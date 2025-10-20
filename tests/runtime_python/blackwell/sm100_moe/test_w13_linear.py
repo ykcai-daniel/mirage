@@ -14,6 +14,7 @@ num_topk = 8
 expert_offset = 0
 expert_stride = 12
 
+is_w2_linear = False
 has_residual = False
 
 for reduction_size in reduction_sizes:
@@ -46,7 +47,7 @@ for reduction_size in reduction_sizes:
             residual = None
             
         # mpk impl
-        runtime_kernel_blackwell.w13_linear_sm100(x, w, residual, mpk_routing_indices, mpk_expert_mask, output)
+        runtime_kernel_blackwell.moe_w13_linear_sm100(x, w, residual, mpk_routing_indices, mpk_expert_mask, output)
         # reference impl
         expert_mask = torch.nn.functional.one_hot(topk_expert_indices, num_classes=num_experts).permute(2, 1, 0)
         expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
@@ -54,7 +55,7 @@ for reduction_size in reduction_sizes:
         for i, expert_idx in enumerate(expert_hit):
             if (i+expert_offset) % expert_stride != 0:
                 continue
-            print(f"idx: {i}, expert_idx: {expert_idx.item()}")
+            # print(f"idx: {i}, expert_idx: {expert_idx.item()}")
             expert_w = w[expert_idx].squeeze(0)
             idx, top_x = torch.where(expert_mask[expert_idx].squeeze(0))
             # Index the correct hidden states and compute the expert hidden state for
@@ -79,7 +80,7 @@ for reduction_size in reduction_sizes:
 
         # Warm-up
         for _ in range(16):
-            runtime_kernel_blackwell.w13_linear_sm100(x, w, residual, mpk_routing_indices, mpk_expert_mask, output)
+            runtime_kernel_blackwell.moe_w13_linear_sm100(x, w, residual, mpk_routing_indices, mpk_expert_mask, output)
 
         torch.cuda.synchronize()
         starter, ender = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
@@ -88,7 +89,7 @@ for reduction_size in reduction_sizes:
         repetitions = 1000
         starter.record()
         for rep in range(repetitions):
-            runtime_kernel_blackwell.w13_linear_sm100(x, w, residual, mpk_routing_indices, mpk_expert_mask, output)
+            runtime_kernel_blackwell.moe_w13_linear_sm100(x, w, residual, mpk_routing_indices, mpk_expert_mask, output)
         ender.record()
         torch.cuda.synchronize()
         total_time = starter.elapsed_time(ender)

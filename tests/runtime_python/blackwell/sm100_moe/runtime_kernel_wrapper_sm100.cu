@@ -114,7 +114,7 @@ void topk_softmax_sm100_kernel(torch::Tensor gating_output,
   }
 }
 
-// w13_linear_sm100
+// moe_linear_sm100
 
 template <typename T,
           int BATCH_SIZE,
@@ -124,6 +124,7 @@ template <typename T,
           int NUM_TOPK,
           int EXPERT_OFFSET,
           int EXPERT_STRIDE,
+          bool W13_LINEAR,
           class InputTensor,
           class BiasTensor,
           class IndicesTensor,
@@ -135,7 +136,7 @@ template <typename T,
           int NUM_AB_STAGE = 8,
           int NUM_ACC_STAGE = 2,
           int NUM_C_STAGE = 4>
-__global__ __launch_bounds__(256, 1) void w13_linear_sm100_wrapper(
+__global__ __launch_bounds__(256, 1) void moe_linear_sm100_wrapper(
     void * tma_w_desc_ptr,
     InputTensor mInput,
     BiasTensor mBias,
@@ -172,7 +173,7 @@ __global__ __launch_bounds__(256, 1) void w13_linear_sm100_wrapper(
 
   TMA_A tma_a(static_cast<CUtensorMap*>(tma_w_desc_ptr));
 
-  kernel::w13_linear_sm100_task_impl<
+  kernel::moe_linear_sm100_task_impl<
           T, 
           TMA_A,
           InputTensor,
@@ -189,14 +190,15 @@ __global__ __launch_bounds__(256, 1) void w13_linear_sm100_wrapper(
           NUM_TOPK,
           EXPERT_OFFSET,
           EXPERT_STRIDE,
+          W13_LINEAR,
           NoBias,
           NUM_AB_STAGE,
           NUM_ACC_STAGE,
           NUM_C_STAGE>(tma_a, mInput, mBias, mRoutingIndices, mMask, mOutput);
 }
 
-template <typename T, int BATCH_SIZE, int OUTPUT_SIZE, int REDUCTION_SIZE, int NUM_EXPERTS, int NUM_TOPK, int EXPERT_OFFSET, int EXPERT_STRIDE>
-void launch_w13_linear_sm100(void *input_ptr,
+template <typename T, int BATCH_SIZE, int OUTPUT_SIZE, int REDUCTION_SIZE, int NUM_EXPERTS, int NUM_TOPK, int EXPERT_OFFSET, int EXPERT_STRIDE, bool W13_LINEAR=true>
+void launch_moe_linear_sm100(void *input_ptr,
                           void *weight_ptr,
                           void *mpk_routing_indices_ptr,
                           void *mpk_expert_mask_ptr,
@@ -240,10 +242,6 @@ void launch_w13_linear_sm100(void *input_ptr,
   void *tma_desc_weight;
   tma_desc_weight = desc_w_ptr;
 
-  // Input
-  cute::Layout layout_input = cute::make_layout(cute::make_shape(BATCH_SIZE, REDUCTION_SIZE), cute::make_stride(REDUCTION_SIZE, cute::Int<1>{}));
-  cute::Tensor mInput = cute::make_tensor(cute::make_gmem_ptr(static_cast<T*>(input_ptr)), layout_input);
-
   // Residual
   cute::Layout layout_bias = cute::make_layout(cute::make_shape(BATCH_SIZE, OUTPUT_SIZE, NUM_EXPERTS), cute::make_stride(OUTPUT_SIZE, cute::Int<1>{}, BATCH_SIZE * OUTPUT_SIZE));
   cute::Tensor mBias = cute::make_tensor(cute::make_gmem_ptr(static_cast<T*>(residual_ptr)), layout_bias);
@@ -265,45 +263,87 @@ void launch_w13_linear_sm100(void *input_ptr,
   dim3 cluster_dim(1, 1, 1);
   int smemBytes = 224 * 1024;
 
-  if(residual_ptr != nullptr){
-    auto* kernel_ptr = &w13_linear_sm100_wrapper<T,
-                                BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE,
-                                decltype(mInput), decltype(mBias), decltype(mRoutingIndices), decltype(mMask), decltype(mOutput),
-                                MMA_M, MMA_N,
-                                false>;
-    CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr,
-                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      smemBytes));
-    cutlass::ClusterLaunchParams params = {grid_dim, block_dim, cluster_dim, smemBytes};
-    cutlass::Status status = cutlass::launch_kernel_on_cluster(params, (void const*) kernel_ptr,
-                                                              tma_desc_weight, mInput, mBias, mRoutingIndices, mMask, mOutput);
-    CUTE_CHECK_LAST();
+  // Input
+  if constexpr (W13_LINEAR) {
+    cute::Layout layout_input = cute::make_layout(cute::make_shape(BATCH_SIZE, REDUCTION_SIZE), cute::make_stride(REDUCTION_SIZE, cute::Int<1>{}));
+    cute::Tensor mInput = cute::make_tensor(cute::make_gmem_ptr(static_cast<T*>(input_ptr)), layout_input);  
+    if(residual_ptr != nullptr){
+      auto* kernel_ptr = &moe_linear_sm100_wrapper<T,
+                                  BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE, W13_LINEAR,
+                                  decltype(mInput), decltype(mBias), decltype(mRoutingIndices), decltype(mMask), decltype(mOutput),
+                                  MMA_M, MMA_N,
+                                  false>;
+      CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        smemBytes));
+      cutlass::ClusterLaunchParams params = {grid_dim, block_dim, cluster_dim, smemBytes};
+      cutlass::Status status = cutlass::launch_kernel_on_cluster(params, (void const*) kernel_ptr,
+                                                                tma_desc_weight, mInput, mBias, mRoutingIndices, mMask, mOutput);
+      CUTE_CHECK_LAST();
 
-    if (status != cutlass::Status::kSuccess) {
-      std::cerr << "Error: Failed at kernel Launch" << std::endl;
+      if (status != cutlass::Status::kSuccess) {
+        std::cerr << "Error: Failed at kernel Launch" << std::endl;
+      }
+    } else {
+      auto* kernel_ptr = &moe_linear_sm100_wrapper<T,
+                                  BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE, W13_LINEAR,
+                                  decltype(mInput), decltype(mBias), decltype(mRoutingIndices), decltype(mMask), decltype(mOutput),
+                                  MMA_M, MMA_N,
+                                  true>;
+      CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        smemBytes));
+      cutlass::ClusterLaunchParams params = {grid_dim, block_dim, cluster_dim, smemBytes};
+      cutlass::Status status = cutlass::launch_kernel_on_cluster(params, (void const*) kernel_ptr,
+                                                                tma_desc_weight, mInput, mBias, mRoutingIndices, mMask, mOutput);
+      CUTE_CHECK_LAST();
+
+      if (status != cutlass::Status::kSuccess) {
+        std::cerr << "Error: Failed at kernel Launch" << std::endl;
+      }
     }
   } else {
-    auto* kernel_ptr = &w13_linear_sm100_wrapper<T,
-                                BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE,
-                                decltype(mInput), decltype(mBias), decltype(mRoutingIndices), decltype(mMask), decltype(mOutput),
-                                MMA_M, MMA_N,
-                                true>;
-    CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr,
-                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      smemBytes));
-    cutlass::ClusterLaunchParams params = {grid_dim, block_dim, cluster_dim, smemBytes};
-    cutlass::Status status = cutlass::launch_kernel_on_cluster(params, (void const*) kernel_ptr,
-                                                              tma_desc_weight, mInput, mBias, mRoutingIndices, mMask, mOutput);
-    CUTE_CHECK_LAST();
+    cute::Layout layout_input = cute::make_layout(cute::make_shape(BATCH_SIZE, REDUCTION_SIZE, NUM_TOPK), cute::make_stride(REDUCTION_SIZE * NUM_TOPK, cute::Int<1>{}, REDUCTION_SIZE));
+    cute::Tensor mInput = cute::make_tensor(cute::make_gmem_ptr(static_cast<T*>(input_ptr)), layout_input);
+    if(residual_ptr != nullptr){
+      auto* kernel_ptr = &moe_linear_sm100_wrapper<T,
+                                  BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE, W13_LINEAR,
+                                  decltype(mInput), decltype(mBias), decltype(mRoutingIndices), decltype(mMask), decltype(mOutput),
+                                  MMA_M, MMA_N,
+                                  false>;
+      CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        smemBytes));
+      cutlass::ClusterLaunchParams params = {grid_dim, block_dim, cluster_dim, smemBytes};
+      cutlass::Status status = cutlass::launch_kernel_on_cluster(params, (void const*) kernel_ptr,
+                                                                tma_desc_weight, mInput, mBias, mRoutingIndices, mMask, mOutput);
+      CUTE_CHECK_LAST();
 
-    if (status != cutlass::Status::kSuccess) {
-      std::cerr << "Error: Failed at kernel Launch" << std::endl;
+      if (status != cutlass::Status::kSuccess) {
+        std::cerr << "Error: Failed at kernel Launch" << std::endl;
+      }
+    } else {
+      auto* kernel_ptr = &moe_linear_sm100_wrapper<T,
+                                  BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE, W13_LINEAR,
+                                  decltype(mInput), decltype(mBias), decltype(mRoutingIndices), decltype(mMask), decltype(mOutput),
+                                  MMA_M, MMA_N,
+                                  true>;
+      CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        smemBytes));
+      cutlass::ClusterLaunchParams params = {grid_dim, block_dim, cluster_dim, smemBytes};
+      cutlass::Status status = cutlass::launch_kernel_on_cluster(params, (void const*) kernel_ptr,
+                                                                tma_desc_weight, mInput, mBias, mRoutingIndices, mMask, mOutput);
+      CUTE_CHECK_LAST();
+
+      if (status != cutlass::Status::kSuccess) {
+        std::cerr << "Error: Failed at kernel Launch" << std::endl;
+      }
     }
   }
-
 }
 
-void w13_linear_sm100_kernel(torch::Tensor input,
+void moe_w13_linear_sm100_kernel(torch::Tensor input,
                           torch::Tensor weight,
                           c10::optional<at::Tensor> residual,
                           torch::Tensor mpk_routing_indices,
@@ -390,6 +430,6 @@ void silu_mul_sm100_kernel(torch::Tensor w1x_w3x,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("topk_softmax_sm100", &topk_softmax_sm100_kernel, "TopK Softmax fused SM100");
-  m.def("w13_linear_sm100", &w13_linear_sm100_kernel, "W13 Linear kernel SM100");
-  m.def("silu_mul_sm100", &silu_mul_sm100_kernel, "SiLU multiplication kernel SM100");
+  m.def("moe_w13_linear_sm100", &moe_w13_linear_sm100_kernel, "MoE W13 Linear kernel SM100");
+  m.def("moe_w2_linear_sm100", &moe_w2_linear_sm100_kernel, "MoE W2 Linear kernel SM100");
 }
