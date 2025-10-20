@@ -12,16 +12,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
- // Put torch/extension.h first to avoid conflicts with pybind11
-#include <torch/extension.h>
-
 #include "runtime_header.h"
 #include "blackwell/task_header.cuh"
 #include "hopper/tma_2d.cuh"
-#include "common/common_header.cuh"
 #include "tma.cuh"
 #include <cuda_runtime.h>
-
+#include <torch/extension.h>
 
 #include <iostream>
 #include <cstdio>
@@ -376,51 +372,47 @@ void moe_w13_linear_sm100_kernel(torch::Tensor input,
   assert(mpk_expert_mask.size(0) == NUM_EXPERTS);
   assert(!has_residual);
 
-  launch_w13_linear_sm100<bfloat16, BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE>(input_ptr, weight_ptr, mpk_routing_indices_ptr, mpk_expert_mask_ptr, output_ptr, residual_ptr);
+  launch_moe_linear_sm100<bfloat16, BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE, true>(input_ptr, weight_ptr, mpk_routing_indices_ptr, mpk_expert_mask_ptr, output_ptr, residual_ptr);
   cudaError_t err = cudaDeviceSynchronize();
   if (err != cudaSuccess) {
     printf("CUDA kernel launch error: %s\n", cudaGetErrorString(err));
   }
 }
 
-// silu_mul_sm100
-template <typename T>
-__global__ __launch_bounds__(256,1) void silu_mul_sm100_wrapper(
-    void const *w1x_w3x_ptr, // Shape: B, TopK, 2*Inter, compact
-    ️void *output_ptr, // Shape: B, TopK, Inter
-    int batch_size,
-    int topk_size,
-    int inter_size) {
+void moe_w2_linear_sm100_kernel(torch::Tensor input,
+                          torch::Tensor weight,
+                          c10::optional<at::Tensor> residual,
+                          torch::Tensor mpk_routing_indices,
+                          torch::Tensor mpk_expert_mask,
+                          torch::Tensor output) {
 
-  kernel::silu_mul_sm100_task_impl<T>(w1x_w3x_ptr, output_ptr, batch_size, topk_size, inter_size);
-}
-
-// w1x * w3x shape: B, K, 2*Iter (The result of [w1,w3] * x)
-// output shape: B, K, Iter (SiLU(w1x) * w3x)
-void silu_mul_sm100_kernel(torch::Tensor w1x_w3x,
-                     torch::Tensor output) {
-  assert(w1x_w3x.size(1) == output.size(1));
-  assert(w1x_w3x.size(2) == 2 * output.size(2));
-
+  void *input_ptr = input.data_ptr();
+  void *weight_ptr = weight.data_ptr();
+  bool has_residual = residual.has_value();
+  void *residual_ptr = has_residual ? residual->data_ptr() : nullptr;
+  void *mpk_routing_indices_ptr = mpk_routing_indices.data_ptr();
+  void *mpk_expert_mask_ptr = mpk_expert_mask.data_ptr();
   void *output_ptr = output.data_ptr();
-  void *w1x_w3x_ptr = w1x_w3x.data_ptr();
 
-  int batch_size = output.size(0);
-  int topk_size = output.size(1);
-  int inter_size = output.size(2);
+  // const int BATCH_SIZE = input.size(0);
+  // const int OUTPUT_SIZE = output.size(1);
+  // const int REDUCTION_SIZE = weight.size(1);
 
-  // output numel
-  int numel = output.numel();
+  constexpr int BATCH_SIZE = 8;
+  constexpr int OUTPUT_SIZE = 128;
+  constexpr int REDUCTION_SIZE = 2048;
+  constexpr int NUM_EXPERTS = 128;
+  constexpr int NUM_TOPK = 8;
+  constexpr int EXPERT_OFFSET = 0;
+  constexpr int EXPERT_STRIDE = 12;
 
-  constexpr int ELEMENT_PER_THREAD = 8;
-  constexpr int BLOCK_SIZE = 256;
+  assert(input.size(0) == BATCH_SIZE && input.size(1) == NUM_TOPK && input.size(2) == REDUCTION_SIZE);
+  assert(weight.size(0) == NUM_EXPERTS && weight.size(1) == OUTPUT_SIZE && weight.size(2) == REDUCTION_SIZE);
+  assert(mpk_routing_indices.size(0) == NUM_EXPERTS && mpk_routing_indices.size(1) == BATCH_SIZE);
+  assert(mpk_expert_mask.size(0) == NUM_EXPERTS);
+  assert(!has_residual);
 
-  int grid_x = (numel + BLOCK_SIZE * ELEMENT_PER_THREAD - 1) / (BLOCK_SIZE * ELEMENT_PER_THREAD);
-  // Same as the kernel in runtime_kernel_wrapper.cu
-  dim3 grid_dim(grid_x, 1, 1);
-  dim3 block_dim(BLOCK_SIZE, 1, 1);
-
-  silu_mul_sm100_wrapper<bfloat16><<<grid_dim,block_dim>>>(w1x_w3x_ptr, output_ptr, batch_size, topk_size, inter_size);
+  launch_moe_linear_sm100<bfloat16, BATCH_SIZE, OUTPUT_SIZE, REDUCTION_SIZE, NUM_EXPERTS, NUM_TOPK, EXPERT_OFFSET, EXPERT_STRIDE, false>(input_ptr, weight_ptr, mpk_routing_indices_ptr, mpk_expert_mask_ptr, output_ptr, residual_ptr);
   cudaError_t err = cudaDeviceSynchronize();
   if (err != cudaSuccess) {
     printf("CUDA kernel launch error: %s\n", cudaGetErrorString(err));
